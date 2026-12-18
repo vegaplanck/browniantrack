@@ -1,6 +1,10 @@
+import logging
+import os
 import queue
+import subprocess
 import threading
 from pathlib import Path
+from typing import Literal
 
 import pandas as pd
 import trackpy as tp
@@ -10,6 +14,7 @@ from PySide6.QtCore import (
     QAbstractTableModel,
     QModelIndex,
     QPoint,
+    QPointF,
     QRectF,
     QSignalBlocker,
     QSize,
@@ -19,9 +24,12 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QColor,
     QCloseEvent,
+    QIcon,
     QPainter,
     QPaintEvent,
     QPalette,
+    QPixmap,
+    QPolygonF,
 )
 from PySide6.QtWidgets import (
     QApplication,
@@ -46,6 +54,7 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QTableView,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -60,6 +69,9 @@ from browniantrack.core.tracking import (
     write_physical_report_xlsx,
 )
 from browniantrack.core.video_preview import PreviewResult, VideoPreviewWorker
+
+TransportIconName = Literal["backward", "play", "pause", "stop", "forward"]
+logger = logging.getLogger(__name__)
 
 
 class ThemeSwitch(QCheckBox):
@@ -241,7 +253,10 @@ class MainWindow(QMainWindow):
         self.dark_mode = False
 
         self._build_ui()
-        self._apply_theme(False)
+        initial_dark_mode = self._detect_system_dark_mode()
+        with QSignalBlocker(self.theme_switch):
+            self.theme_switch.setChecked(initial_dark_mode)
+        self._apply_theme(initial_dark_mode)
         self._configure_timers()
         self._update_result_actions()
 
@@ -384,8 +399,6 @@ class MainWindow(QMainWindow):
         interval_layout.addWidget(interval_note, 3, 0, 1, 2)
         controls_layout.addWidget(interval)
 
-        self.detection_label = QLabel("Detecções: —")
-        controls_layout.addWidget(self.detection_label)
         self.analyze_interval_button = QPushButton("Analisar intervalo")
         self.analyze_interval_button.setEnabled(False)
         self.analyze_interval_button.clicked.connect(
@@ -444,10 +457,30 @@ class MainWindow(QMainWindow):
         playback = QWidget()
         playback_layout = QHBoxLayout(playback)
         playback_layout.setContentsMargins(0, 0, 0, 0)
-        self.play_button = QPushButton("▶ Reproduzir")
-        self.play_button.setEnabled(False)
+        self.step_back_button = self._create_transport_button(
+            "backward",
+            "Retroceder 10 quadros",
+        )
+        self.step_back_button.clicked.connect(lambda: self._seek_by_frames(-10))
+        playback_layout.addWidget(self.step_back_button)
+        self.play_button = self._create_transport_button(
+            "play",
+            "Reproduzir",
+        )
         self.play_button.clicked.connect(lambda: self._toggle_playback())
         playback_layout.addWidget(self.play_button)
+        self.stop_button = self._create_transport_button(
+            "stop",
+            "Parar",
+        )
+        self.stop_button.clicked.connect(lambda: self._stop_playback())
+        playback_layout.addWidget(self.stop_button)
+        self.step_forward_button = self._create_transport_button(
+            "forward",
+            "Avançar 10 quadros",
+        )
+        self.step_forward_button.clicked.connect(lambda: self._seek_by_frames(10))
+        playback_layout.addWidget(self.step_forward_button)
         self.position_scale = QSlider(Qt.Orientation.Horizontal)
         self.position_scale.setRange(0, 0)
         self.position_scale.valueChanged.connect(self._on_seek)
@@ -461,6 +494,155 @@ class MainWindow(QMainWindow):
         self.status = QLabel("Abra um vídeo para começar.")
         self.status.setWordWrap(True)
         video_layout.addWidget(self.status)
+        self.particle_count_status = QLabel("Partículas detectadas: —")
+        self.particle_count_status.setAccessibleName(
+            "Número de partículas detectadas no quadro atual"
+        )
+        self.particle_count_status.setAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        )
+        self.statusBar().setSizeGripEnabled(False)
+        self.statusBar().addWidget(self.particle_count_status)
+
+    def _create_transport_button(
+        self,
+        icon: TransportIconName,
+        description: str,
+    ) -> QToolButton:
+        button = QToolButton()
+        button.setIcon(self._create_transport_icon(icon, self._transport_icon_color()))
+        button.setIconSize(QSize(18, 18))
+        button.setFixedSize(34, 30)
+        button.setAccessibleName(description)
+        button.setToolTip(description)
+        button.setEnabled(False)
+        return button
+
+    @staticmethod
+    def _create_transport_icon(icon_name: TransportIconName, color: QColor) -> QIcon:
+        pixmap = QPixmap(24, 24)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(color)
+
+        if icon_name == "play":
+            painter.drawPolygon(
+                QPolygonF(
+                    [QPointF(6, 4), QPointF(20, 12), QPointF(6, 20)]
+                )
+            )
+        elif icon_name == "pause":
+            painter.drawRoundedRect(QRectF(5, 4, 5, 16), 1, 1)
+            painter.drawRoundedRect(QRectF(14, 4, 5, 16), 1, 1)
+        elif icon_name == "stop":
+            painter.drawRoundedRect(QRectF(5, 5, 14, 14), 1, 1)
+        elif icon_name == "backward":
+            painter.drawPolygon(
+                QPolygonF(
+                    [QPointF(11, 4), QPointF(3, 12), QPointF(11, 20)]
+                )
+            )
+            painter.drawPolygon(
+                QPolygonF(
+                    [QPointF(21, 4), QPointF(13, 12), QPointF(21, 20)]
+                )
+            )
+        else:
+            painter.drawPolygon(
+                QPolygonF(
+                    [QPointF(3, 4), QPointF(11, 12), QPointF(3, 20)]
+                )
+            )
+            painter.drawPolygon(
+                QPolygonF(
+                    [QPointF(13, 4), QPointF(21, 12), QPointF(13, 20)]
+                )
+            )
+
+        painter.end()
+        return QIcon(pixmap)
+
+    def _transport_icon_color(self) -> QColor:
+        if self.video_path is None:
+            return QColor("#80868b" if self.dark_mode else "#9aa0a6")
+        return QColor("#ffffff" if self.dark_mode else "#000000")
+
+    def _update_transport_icons(self) -> None:
+        color = self._transport_icon_color()
+        icons = (
+            (self.step_back_button, "backward"),
+            (self.play_button, "pause" if self.playing else "play"),
+            (self.stop_button, "stop"),
+            (self.step_forward_button, "forward"),
+        )
+        for button, icon_name in icons:
+            button.setIcon(self._create_transport_icon(icon_name, color))
+        play_action = "Pausar" if self.playing else "Reproduzir"
+        self.play_button.setAccessibleName(play_action)
+        self.play_button.setToolTip(play_action)
+
+    def _set_transport_controls_enabled(self, enabled: bool) -> None:
+        for button in (
+            self.step_back_button,
+            self.play_button,
+            self.stop_button,
+            self.step_forward_button,
+        ):
+            button.setEnabled(enabled)
+        self._update_transport_icons()
+
+    @staticmethod
+    def _detect_system_dark_mode() -> bool:
+        application = QApplication.instance()
+        if application is None:
+            raise RuntimeError("QApplication deve ser inicializado antes da janela.")
+
+        desktop_names = os.environ.get("XDG_CURRENT_DESKTOP", "").lower().split(":")
+        if "gnome" in desktop_names:
+            try:
+                result = subprocess.run(
+                    [
+                        "gsettings",
+                        "get",
+                        "org.gnome.desktop.interface",
+                        "color-scheme",
+                    ],
+                    capture_output=True,
+                    check=True,
+                    text=True,
+                    timeout=1,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                logger.warning(
+                    "Não foi possível consultar o tema do GNOME via gsettings; "
+                    "usando a preferência do Qt: %s",
+                    error,
+                )
+            else:
+                color_scheme = result.stdout.strip().strip("'\"")
+                if color_scheme == "prefer-dark":
+                    return True
+                if color_scheme in {"default", "prefer-light"}:
+                    return False
+                logger.warning(
+                    "Esquema de cores do GNOME não reconhecido (%r); "
+                    "usando a preferência do Qt.",
+                    color_scheme,
+                )
+
+        color_scheme = application.styleHints().colorScheme()
+        if color_scheme == Qt.ColorScheme.Dark:
+            return True
+        if color_scheme == Qt.ColorScheme.Light:
+            return False
+        return (
+            application.palette()
+            .color(QPalette.ColorRole.Window)
+            .lightness()
+            < 128
+        )
 
     def _apply_theme(self, dark: bool) -> None:
         self.dark_mode = dark
@@ -537,6 +719,7 @@ class MainWindow(QMainWindow):
         for text in self.axes.texts:
             text.set_color(foreground)
         self.canvas.draw_idle()
+        self._update_transport_icons()
 
     def _configure_timers(self) -> None:
         self.playback_timer = QTimer(self)
@@ -583,7 +766,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Não foi possível abrir o vídeo", str(error))
             return
 
-        self._stop_playback()
+        self._pause_playback()
         if self.preview_worker is not None:
             self.preview_worker.close()
 
@@ -592,6 +775,7 @@ class MainWindow(QMainWindow):
         self.video_frame_rate = info.frame_rate
         self.current_frame_index = 0
         self.current_preview = None
+        self.particle_count_status.setText("Partículas detectadas: —")
         self.preview_worker = VideoPreviewWorker(video_path)
         self.preview_in_flight = False
         self.video_label.setText(
@@ -612,9 +796,8 @@ class MainWindow(QMainWindow):
             self.position_scale.setRange(0, max(0, info.frame_count - 1))
             self.position_scale.setValue(0)
         self._update_playback_position_label()
-        self.detection_label.setText("Detecções: —")
         self.status.setText("Carregando primeiro quadro…")
-        self.play_button.setEnabled(True)
+        self._set_transport_controls_enabled(True)
         self.analyze_interval_button.setEnabled(True)
         self.analyze_all_button.setEnabled(True)
         self.results = None
@@ -705,6 +888,7 @@ class MainWindow(QMainWindow):
         self.current_preview = result
         if result.color_frame is None or result.grayscale_frame is None:
             return
+        self._set_transport_controls_enabled(True)
 
         image = (
             result.grayscale_frame
@@ -735,18 +919,16 @@ class MainWindow(QMainWindow):
         self.canvas.draw_idle()
 
         count = len(result.features) if result.features is not None else 0
-        self.detection_label.setText(f"Detecções: {count}")
         self._update_playback_position_label(result.frame_index)
         with QSignalBlocker(self.position_scale):
             self.position_scale.setValue(result.frame_index)
-        self.status.setText(
-            f"Quadro {result.frame_index + 1}: {count} partículas detectadas."
-        )
+        self.particle_count_status.setText(f"Partículas detectadas: {count}")
 
     def _preview_failed(self, result: PreviewResult) -> None:
-        self._stop_playback()
+        self._pause_playback()
+        self.particle_count_status.setText("Partículas detectadas: —")
         if result.frame_index < 0:
-            self.play_button.setEnabled(False)
+            self._set_transport_controls_enabled(False)
         self.status.setText("Não foi possível processar este quadro.")
         QMessageBox.critical(
             self,
@@ -758,7 +940,7 @@ class MainWindow(QMainWindow):
         if self.preview_worker is None:
             return
         if self.playing:
-            self._stop_playback()
+            self._pause_playback()
             return
 
         if self.current_frame_index >= self.video_frame_count - 1:
@@ -766,20 +948,41 @@ class MainWindow(QMainWindow):
             with QSignalBlocker(self.position_scale):
                 self.position_scale.setValue(0)
         self.playing = True
-        self.play_button.setText("❚❚ Pausar")
+        self._update_transport_icons()
         if not self.preview_in_flight:
             self._request_frame(self.current_frame_index)
 
-    def _stop_playback(self) -> None:
+    def _pause_playback(self) -> None:
         self.playing = False
-        self.play_button.setText("▶ Reproduzir")
+        self._update_transport_icons()
         self.playback_timer.stop()
+
+    def _stop_playback(self) -> None:
+        self._pause_playback()
+        if self.video_path is not None and self.video_frame_count > 0:
+            self._seek_to_frame(0)
+
+    def _seek_by_frames(self, offset: int) -> None:
+        if self.video_path is None or self.video_frame_count == 0:
+            return
+        self._pause_playback()
+        self._seek_to_frame(self.current_frame_index + offset)
+
+    def _seek_to_frame(self, frame_index: int) -> None:
+        if self.video_path is None or self.video_frame_count == 0:
+            return
+        target_frame = max(0, min(frame_index, self.video_frame_count - 1))
+        self.current_frame_index = target_frame
+        with QSignalBlocker(self.position_scale):
+            self.position_scale.setValue(target_frame)
+        self._update_playback_position_label(target_frame)
+        self._request_frame(target_frame)
 
     def _schedule_next_frame(self) -> None:
         if not self.playing:
             return
         if self.current_frame_index >= self.video_frame_count - 1:
-            self._stop_playback()
+            self._pause_playback()
             return
         delay_ms = max(1, round(1000 / self.video_frame_rate))
         self.playback_timer.start(delay_ms)
@@ -891,7 +1094,7 @@ class MainWindow(QMainWindow):
             return
         settings = self._read_settings()
 
-        self._stop_playback()
+        self._pause_playback()
         self.analysis_in_progress = True
         self.analysis_range = (start_frame, end_frame)
         self.results = None

@@ -11,7 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT
 from matplotlib.colors import to_hex
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
     QApplication,
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QTabWidget,
     QTableView,
+    QToolButton,
 )
 
 from browniantrack.core.video_preview import PreviewResult
@@ -41,9 +42,36 @@ class QtMainWindowTests(unittest.TestCase):
             self.assertEqual(window.windowTitle(), "BrownianTrack")
             self.assertIsNone(window.menuWidget())
             self.assertIsInstance(window.canvas, FigureCanvasQTAgg)
+            self.assertEqual(
+                window.particle_count_status.text(),
+                "Partículas detectadas: —",
+            )
+            self.assertIs(window.particle_count_status.parent(), window.statusBar())
+            self.assertTrue(
+                window.particle_count_status.alignment()
+                & Qt.AlignmentFlag.AlignLeft
+            )
+            self.assertFalse(window.statusBar().isSizeGripEnabled())
+            self.assertTrue(
+                all(
+                    not button.isEnabled()
+                    for button in (
+                        window.step_back_button,
+                        window.play_button,
+                        window.stop_button,
+                        window.step_forward_button,
+                    )
+                )
+            )
             self.assertFalse(
                 any(
                     label.text() == "BrownianTrack"
+                    for label in window.findChildren(QLabel)
+                )
+            )
+            self.assertFalse(
+                any(
+                    label.text().startswith("Detecções:")
                     for label in window.findChildren(QLabel)
                 )
             )
@@ -72,6 +100,94 @@ class QtMainWindowTests(unittest.TestCase):
 
             self.assertEqual(window.current_frame_index, 2)
             self.assertEqual(window.frame_label.text(), "Quadro: 3 / 20")
+        finally:
+            window.close()
+            self.application.processEvents()
+
+    def test_video_transport_buttons_seek_ten_frames_and_stop(self) -> None:
+        window = MainWindow()
+        window.video_path = Path("sample.mp4")
+        window.video_frame_count = 35
+        window.position_scale.setRange(0, 34)
+        for button in (
+            window.step_back_button,
+            window.play_button,
+            window.stop_button,
+            window.step_forward_button,
+        ):
+            button.setEnabled(True)
+
+        try:
+            window.current_frame_index = 25
+            window.step_back_button.click()
+            self.assertEqual(window.current_frame_index, 15)
+            self.assertEqual(window.position_scale.value(), 15)
+
+            window.step_forward_button.click()
+            self.assertEqual(window.current_frame_index, 25)
+
+            window.current_frame_index = 2
+            window.step_back_button.click()
+            self.assertEqual(window.current_frame_index, 0)
+
+            window.current_frame_index = 30
+            window.step_forward_button.click()
+            self.assertEqual(window.current_frame_index, 34)
+
+            window.current_frame_index = 20
+            window.playing = True
+            window.playback_timer.start(1000)
+            window.stop_button.click()
+            self.assertFalse(window.playing)
+            self.assertFalse(window.playback_timer.isActive())
+            self.assertEqual(window.current_frame_index, 0)
+            self.assertEqual(window.position_scale.value(), 0)
+            self.assertEqual(window.frame_label.text(), "Quadro: 1 / 35")
+            self.assertEqual(window.play_button.accessibleName(), "Reproduzir")
+            self.assertIsInstance(window.play_button, QToolButton)
+        finally:
+            window.close()
+            self.application.processEvents()
+
+    def test_transport_buttons_enable_after_a_video_frame_loads(self) -> None:
+        window = MainWindow()
+        window.video_path = Path("sample.mp4")
+        window.video_frame_count = 1
+        frame = np.zeros((8, 8, 3), dtype=np.uint8)
+        features = pd.DataFrame({"x": [1, 2], "y": [3, 4]})
+        buttons = (
+            window.step_back_button,
+            window.play_button,
+            window.stop_button,
+            window.step_forward_button,
+        )
+        try:
+            self.assertTrue(all(not button.isEnabled() for button in buttons))
+            window._display_preview(
+                PreviewResult(
+                    0,
+                    color_frame=frame,
+                    grayscale_frame=frame,
+                    features=features,
+                )
+            )
+            self.assertTrue(all(button.isEnabled() for button in buttons))
+            self.assertEqual(
+                window.particle_count_status.text(),
+                "Partículas detectadas: 2",
+            )
+            self.assertEqual(window.frame_label.text(), "Quadro: 1 / 1")
+            play_icon = window.play_button.icon().pixmap(QSize(24, 24)).toImage()
+            initial_icon_color = "#ffffff" if window.dark_mode else "#000000"
+            self.assertEqual(play_icon.pixelColor(8, 12).name(), initial_icon_color)
+
+            window.theme_switch.setChecked(not window.dark_mode)
+            changed_play_icon = window.play_button.icon().pixmap(QSize(24, 24)).toImage()
+            changed_icon_color = "#ffffff" if window.dark_mode else "#000000"
+            self.assertEqual(
+                changed_play_icon.pixelColor(8, 12).name(),
+                changed_icon_color,
+            )
         finally:
             window.close()
             self.application.processEvents()
@@ -147,10 +263,11 @@ class QtMainWindowTests(unittest.TestCase):
     def test_theme_toggle_updates_qt_palette_and_plot(self) -> None:
         window = MainWindow()
         try:
+            initial_dark = window.dark_mode
+            self.assertEqual(window.theme_switch.isChecked(), initial_dark)
             window.resize(1000, 700)
             window.show()
             self.application.processEvents()
-            self.assertFalse(window.dark_mode)
             self.assertEqual(
                 window.toolBarArea(window.appearance_toolbar),
                 Qt.ToolBarArea.TopToolBarArea,
@@ -166,7 +283,7 @@ class QtMainWindowTests(unittest.TestCase):
                 self.application.palette()
                 .color(QPalette.ColorRole.Window)
                 .name(),
-                "#f4f5f7",
+                "#202124" if initial_dark else "#f4f5f7",
             )
             disabled_button_palette = window.tracking_data_button.palette()
             self.assertEqual(
@@ -174,16 +291,18 @@ class QtMainWindowTests(unittest.TestCase):
                     QPalette.ColorGroup.Disabled,
                     QPalette.ColorRole.Button,
                 ).name(),
-                "#dfe2e6",
+                "#303134" if initial_dark else "#dfe2e6",
             )
             self.assertEqual(
                 disabled_button_palette.color(
                     QPalette.ColorGroup.Disabled,
                     QPalette.ColorRole.ButtonText,
                 ).name(),
-                "#767b82",
+                "#80868b" if initial_dark else "#767b82",
             )
 
+            window.theme_switch.setChecked(not initial_dark)
+            self.assertEqual(window.dark_mode, not initial_dark)
             window.theme_switch.setChecked(True)
             self.assertTrue(window.dark_mode)
             self.assertEqual(
@@ -216,6 +335,34 @@ class QtMainWindowTests(unittest.TestCase):
         finally:
             window.close()
             self.application.processEvents()
+
+    def test_initial_theme_matches_detected_desktop_scheme(self) -> None:
+        for dark_mode in (False, True):
+            with patch.object(
+                MainWindow,
+                "_detect_system_dark_mode",
+                return_value=dark_mode,
+            ):
+                window = MainWindow()
+            try:
+                self.assertEqual(window.dark_mode, dark_mode)
+                self.assertEqual(window.theme_switch.isChecked(), dark_mode)
+            finally:
+                window.close()
+                self.application.processEvents()
+
+    def test_gnome_color_scheme_overrides_qt_palette(self) -> None:
+        with (
+            patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "GNOME"}),
+            patch("browniantrack.ui.main_window.subprocess.run") as run,
+        ):
+            run.return_value.stdout = "'prefer-dark'\n"
+            self.assertTrue(MainWindow._detect_system_dark_mode())
+
+            run.return_value.stdout = "'prefer-light'\n"
+            self.assertFalse(MainWindow._detect_system_dark_mode())
+
+        self.assertEqual(run.call_count, 2)
 
     def test_visualize_plot_opens_matplotlib_toolbar_dialog(self) -> None:
         window = MainWindow()

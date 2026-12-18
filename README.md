@@ -60,13 +60,15 @@ GitHub uma tag cujo nome comece por `v`, por exemplo `v0.1.0`.
 
 ## Uso
 
-Use **Modo escuro** na barra superior para alternar a aparência da interface sem
+Na inicialização, o aplicativo tenta seguir o esquema de cores do desktop. Use
+**Modo escuro** na barra superior para alternar manualmente a aparência sem
 reiniciar o aplicativo.
 
 1. Abra um vídeo pelo menu **Arquivo → Abrir…** ou use `Ctrl+O` (`Cmd+O` no
    macOS). O PIMS abre o arquivo para validar a leitura e exibe as dimensões e
    a quantidade de quadros.
-2. Use **Reproduzir/Pausar** e a barra de posição para acompanhar o vídeo.
+2. Use os controles de vídeo para retroceder ou avançar 10 quadros,
+   **Reproduzir/Pausar**, **Parar** para voltar ao início e a barra de posição.
    O indicador da reprodução também acompanha a unidade selecionada no
    intervalo: mostra o quadro atual ou o tempo decorrido em segundos.
 3. Digite o diâmetro e a massa mínima e clique em **Aplicar** ao lado do campo.
